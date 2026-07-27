@@ -25,7 +25,7 @@ use tracing::{error, trace};
 use super::{
     super::{
         super::{
-            EventCacheError, EventsOrigin, Result, TimelineVectorDiffs,
+            EventCacheError, EventsOrigin, PaginationUpdateId, Result, TimelineVectorDiffs,
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
         },
         pagination::{
@@ -234,17 +234,21 @@ impl PaginatedCache for ThreadEventCacheWrapper {
                 // Send the diffs while the state lock is still held: the
                 // indices they carry are only valid if no other change to the
                 // linked chunk is sent before them.
-                if !timeline_event_diffs.is_empty() {
+                let update_ids = if timeline_event_diffs.is_empty() {
+                    Vec::new()
+                } else {
+                    let update_id = PaginationUpdateId::new();
                     state.update_sender.send(
                         ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
                             diffs: timeline_event_diffs,
-                            origin: EventsOrigin::Cache,
+                            origin: EventsOrigin::CachePagination(update_id),
                         }),
                         Some(RoomEventCacheGenericUpdate { room_id: self.cache.room_id.clone() }),
                     );
-                }
+                    vec![update_id]
+                };
 
-                LoadMoreEventsBackwardsOutcome::Events { events, reached_start }
+                LoadMoreEventsBackwardsOutcome::Events { events, reached_start, update_ids }
             }
         })
     }
@@ -417,17 +421,21 @@ impl PaginatedCache for ThreadEventCacheWrapper {
         // Notify observers about the updates.
         let timeline_event_diffs = state.thread_linked_chunk_mut().updates_as_vector_diffs();
 
-        if !timeline_event_diffs.is_empty() {
+        let update_ids = if timeline_event_diffs.is_empty() {
+            Vec::new()
+        } else {
+            let update_id = PaginationUpdateId::new();
             state.update_sender.send(
                 ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
                     diffs: timeline_event_diffs,
-                    origin: EventsOrigin::Pagination,
+                    origin: EventsOrigin::Pagination(update_id),
                 }),
                 Some(RoomEventCacheGenericUpdate { room_id: state.room_id.clone() }),
             );
-        }
+            vec![update_id]
+        };
 
-        Ok(Some(BackPaginationOutcome { reached_start, events }))
+        Ok(Some(BackPaginationOutcome { reached_start, events, update_ids }))
     }
 }
 

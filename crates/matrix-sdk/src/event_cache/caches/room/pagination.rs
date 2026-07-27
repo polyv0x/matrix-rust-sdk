@@ -39,7 +39,7 @@ pub use super::super::pagination::PaginationStatus;
 use super::{
     super::{
         super::{
-            EventCacheError, EventsOrigin, Result, RoomEventCacheGenericUpdate,
+            EventCacheError, EventsOrigin, PaginationUpdateId, Result, RoomEventCacheGenericUpdate,
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
         },
         TimelineVectorDiffs,
@@ -291,17 +291,21 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
                 // Send the diffs while the state lock is still held: the
                 // indices they carry are only valid if no other change to the
                 // linked chunk is sent before them.
-                if !timeline_event_diffs.is_empty() {
+                let update_ids = if timeline_event_diffs.is_empty() {
+                    Vec::new()
+                } else {
+                    let update_id = PaginationUpdateId::new();
                     state.update_sender.send(
                         RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
                             diffs: timeline_event_diffs,
-                            origin: EventsOrigin::Cache,
+                            origin: EventsOrigin::CachePagination(update_id),
                         }),
                         Some(RoomEventCacheGenericUpdate { room_id: self.room_id.clone() }),
                     );
-                }
+                    vec![update_id]
+                };
 
-                LoadMoreEventsBackwardsOutcome::Events { events, reached_start }
+                LoadMoreEventsBackwardsOutcome::Events { events, reached_start, update_ids }
             }
         })
     }
@@ -445,17 +449,21 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
 
         let timeline_event_diffs = state.room_linked_chunk_mut().updates_as_vector_diffs();
 
-        if !timeline_event_diffs.is_empty() {
+        let update_ids = if timeline_event_diffs.is_empty() {
+            Vec::new()
+        } else {
+            let update_id = PaginationUpdateId::new();
             self.update_sender.send(
                 RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
                     diffs: timeline_event_diffs,
-                    origin: EventsOrigin::Pagination,
+                    origin: EventsOrigin::Pagination(update_id),
                 }),
                 Some(RoomEventCacheGenericUpdate { room_id: self.room_id.clone() }),
             );
-        }
+            vec![update_id]
+        };
 
-        Ok(Some(BackPaginationOutcome { events, reached_start }))
+        Ok(Some(BackPaginationOutcome { events, reached_start, update_ids }))
     }
 }
 
