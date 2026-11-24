@@ -35,29 +35,29 @@ use std::{
 
 use eyeball::Subscriber;
 use eyeball_im::{ObservableVector, VectorSubscriberBatchedStream};
-use futures_util::{future::join_all, pin_mut};
+use futures_util::future::join_all;
 use imbl::Vector;
 use itertools::Itertools;
 use matrix_sdk::{
-    Client, Error as SDKError, Room,
-    deserialized_responses::{RawSyncOrStrippedState, SyncOrStrippedState},
+    Client, Error as SDKError, Room, RoomState, sync::RoomUpdates,
     task_monitor::BackgroundTaskHandle,
 };
 use ruma::{
     OwnedRoomId, RoomId, SpaceChildOrder,
     events::{
-        self, StateEventType, SyncStateEvent,
+        self, StateEventType,
         space::{child::SpaceChildEventContent, parent::SpaceParentEventContent},
     },
 };
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
-use tracing::{error, trace, warn};
+use tracing::warn;
 
 use crate::spaces::{
     graph::SpaceGraph,
-    joined_children::{ChildStateRead, JoinedSubspaceIndex},
+    joined_children::JoinedSubspaceIndex,
     leave::LeaveSpaceHandle,
+    local_state::{SpaceChanges, SpaceLinks},
     room::SpaceRoomChildState,
 };
 pub use crate::spaces::{
@@ -67,6 +67,7 @@ pub use crate::spaces::{
 pub mod graph;
 mod joined_children;
 pub mod leave;
+mod local_state;
 pub mod room;
 pub mod room_list;
 
@@ -106,8 +107,18 @@ pub enum Error {
     LoadRoomMembers(SDKError),
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct RefreshWork {
+    child_reads: Vec<OwnedRoomId>,
+    graph_builds: usize,
+}
+
 struct SpaceState {
     graph: SpaceGraph,
+    links: HashMap<OwnedRoomId, SpaceLinks>,
+    #[cfg(test)]
+    work: RefreshWork,
     top_level_joined_spaces: ObservableVector<SpaceRoom>,
     space_filters: ObservableVector<SpaceFilter>,
     joined_subspaces: JoinedSubspaceIndex,
@@ -165,27 +176,37 @@ impl SpaceService {
     pub async fn new(client: Client) -> Self {
         let space_state = Arc::new(AsyncMutex::new(SpaceState {
             graph: SpaceGraph::new(),
+            links: HashMap::new(),
+            #[cfg(test)]
+            work: RefreshWork::default(),
             top_level_joined_spaces: ObservableVector::new(),
             space_filters: ObservableVector::new(),
             joined_subspaces: JoinedSubspaceIndex::default(),
         }));
+
+        let mut room_updates = client.subscribe_to_all_room_updates();
+        Self::refresh_space_state(&client, &mut *space_state.lock().await).await;
 
         let room_update_handle = client
             .task_monitor()
             .spawn_infinite_task("space_service", {
                 let client = client.clone();
                 let space_state = Arc::clone(&space_state);
-                let all_room_updates_receiver = client.subscribe_to_all_room_updates();
 
                 async move {
-                    pin_mut!(all_room_updates_receiver);
-
                     loop {
-                        match all_room_updates_receiver.recv().await {
+                        match room_updates.recv().await {
                             Ok(updates) if updates.is_empty() => continue,
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                            // A lagged receiver also refreshes from the current store.
-                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            Ok(updates) => {
+                                Self::apply_room_updates(
+                                    &client,
+                                    &mut *space_state.lock().await,
+                                    &updates,
+                                )
+                                .await;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 Self::refresh_space_state(&client, &mut *space_state.lock().await)
                                     .await;
                             }
@@ -194,9 +215,6 @@ impl SpaceService {
                 }
             })
             .abort_on_drop();
-
-        // Make sure to also update the currently joined spaces for the initial values.
-        Self::refresh_space_state(&client, &mut *space_state.lock().await).await;
 
         Self { client, space_state, _room_update_handle: AsyncMutex::new(room_update_handle) }
     }
@@ -536,92 +554,105 @@ impl SpaceService {
         Ok(handle)
     }
 
-    // Serialize reads and publication so a slower, older scan cannot overwrite
-    // an unlink or order edit observed by a concurrent eager getter.
+    // Called on startup, explicit eager reads and broadcast lag. The receiver
+    // is attached before the initial scan so changes racing it remain queued.
     async fn refresh_space_state(client: &Client, state: &mut SpaceState) {
-        let joined_spaces = client.joined_space_rooms();
-        let joined_space_ids =
-            joined_spaces.iter().map(|space| space.room_id()).collect::<HashSet<_>>();
+        let joined = client.joined_space_rooms();
+        let joined_ids: HashSet<_> = joined.iter().map(|room| room.room_id()).collect();
+        let removed: Vec<_> = state
+            .links
+            .keys()
+            .filter(|id| !joined_ids.contains::<RoomId>(id.as_ref()))
+            .cloned()
+            .collect();
+        let mut reads = HashMap::new();
+        for room in &joined {
+            reads.insert(
+                room.room_id().to_owned(),
+                Self::read_links(state, room, SpaceChanges::all()).await,
+            );
+        }
+        Self::update_indexes(client, state, removed, reads).await;
+    }
 
-        // Build a graph to hold the parent-child relations
-        let mut graph = SpaceGraph::new();
-
-        // And also store `m.space.child` ordering info for later use
-        let mut space_child_states = HashMap::<OwnedRoomId, SpaceRoomChildState>::new();
-
-        let mut advertised = HashMap::new();
-
-        // Iterate over all joined spaces and populate the graph with edges based
-        // on `m.space.parent` and `m.space.child` state events.
-        for space in joined_spaces.iter() {
-            graph.add_node(space.room_id().to_owned());
-
-            if let Ok(parents) = space.get_state_events_static::<SpaceParentEventContent>().await {
-                parents.into_iter()
-                .flat_map(|parent_event| match parent_event.deserialize() {
-                    Ok(SyncOrStrippedState::Sync(SyncStateEvent::Original(e))) => {
-                        Some(e.state_key)
-                    }
-                    Ok(SyncOrStrippedState::Sync(SyncStateEvent::Redacted(_))) => None,
-                    Ok(SyncOrStrippedState::Stripped(e)) => Some(e.state_key),
-                    Err(e) => {
-                        trace!(room_id = ?space.room_id(), "Could not deserialize m.space.parent: {e}");
-                        None
-                    }
-                })
-                // Note: this filter, together with the fact that the loop only
-                // ever adds edges out of a joined space, is what guarantees
-                // that the parent end of every edge is a joined space. Both
-                // `joined_parent_ids_of_child` and `top_level_ancestors_of`
-                // rely on it to return joined spaces without re-checking.
-                .filter(|parent| joined_space_ids.contains(&**parent))
-                .for_each(|parent| graph.add_edge(parent, space.room_id().to_owned()));
-            } else {
-                error!(room_id = ?space.room_id(), "Could not get m.space.parent events");
-            }
-
-            let mut child_read = ChildStateRead::default();
-            let fully_synced = space.is_state_fully_synced();
-            if let Ok(children) = space.get_state_events_static::<SpaceChildEventContent>().await {
-                child_read.complete = fully_synced;
-                for raw in children {
-                    match raw.deserialize() {
-                        Ok(SyncOrStrippedState::Sync(SyncStateEvent::Original(e))) => {
-                            let child_state = SpaceRoomChildState {
-                                order: e.content.order,
-                                origin_server_ts: e.origin_server_ts,
-                            };
-                            child_read.entries.insert(
-                                e.state_key.clone(),
-                                (!e.content.via.is_empty()).then(|| child_state.clone()),
-                            );
-                            space_child_states.insert(e.state_key.clone(), child_state);
-                            graph.add_edge(space.room_id().to_owned(), e.state_key);
-                        }
-                        Ok(SyncOrStrippedState::Sync(SyncStateEvent::Redacted(e))) => {
-                            child_read.entries.insert(e.state_key, None);
-                        }
-                        Ok(SyncOrStrippedState::Stripped(e)) => {
-                            child_read.complete = false;
-                            graph.add_edge(space.room_id().to_owned(), e.state_key);
-                        }
-                        Err(err) => {
-                            // An unlink with {} has a valid state key but no
-                            // typed original content. It supersedes a cached link
-                            // even if the surrounding state is partial.
-                            if let RawSyncOrStrippedState::Sync(event) = raw
-                                && let Ok(Some(key)) = event.get_field("state_key")
-                            {
-                                child_read.entries.insert(key, None);
-                            }
-                            trace!(room_id = ?space.room_id(), "Could not deserialize m.space.child: {err}");
-                        }
-                    }
+    async fn apply_room_updates(client: &Client, state: &mut SpaceState, updates: &RoomUpdates) {
+        let mut reads = HashMap::new();
+        let mut removed = Vec::new();
+        let mut presentation_changed = false;
+        for id in updates.iter_all_room_ids() {
+            let room =
+                client.get_room(id).filter(|r| r.is_space() && r.state() == RoomState::Joined);
+            let Some(room) = room else {
+                if state.links.contains_key(id) {
+                    removed.push(id.clone());
                 }
-            } else {
-                error!(room_id = ?space.room_id(), "Could not get m.space.child events");
+                continue;
+            };
+            let changes = match (state.links.get_mut(id), updates.joined.get(id)) {
+                (Some(links), Some(update)) => SpaceChanges::from_update(&room, links, update),
+                _ => SpaceChanges::all(),
+            };
+            presentation_changed |= changes.presentation;
+            if changes.parents || changes.children {
+                let read = Self::read_links(state, &room, changes).await;
+                if changes.children {
+                    reads.insert(id.clone(), read);
+                }
             }
-            advertised.insert(space.room_id().to_owned(), child_read);
+        }
+        if presentation_changed || !reads.is_empty() || !removed.is_empty() {
+            Self::update_indexes(client, state, removed, reads).await;
+        }
+    }
+
+    async fn read_links(
+        state: &mut SpaceState,
+        room: &Room,
+        changes: SpaceChanges,
+    ) -> joined_children::ChildStateRead {
+        let links = state.links.entry(room.room_id().to_owned()).or_default();
+        links.update_metadata(room);
+        if changes.parents {
+            links.read_parents(room).await;
+        }
+        if changes.children {
+            #[cfg(test)]
+            state.work.child_reads.push(room.room_id().to_owned());
+            return links.read_children(room).await;
+        }
+        Default::default()
+    }
+
+    async fn update_indexes(
+        client: &Client,
+        state: &mut SpaceState,
+        removed: Vec<OwnedRoomId>,
+        reads: HashMap<OwnedRoomId, joined_children::ChildStateRead>,
+    ) {
+        for id in &removed {
+            state.links.remove(id);
+        }
+        state.joined_subspaces.update(removed, reads);
+        #[cfg(test)]
+        {
+            state.work.graph_builds += 1;
+        }
+        let joined_spaces = client.joined_space_rooms();
+        let mut graph = SpaceGraph::new();
+        let mut space_child_states = HashMap::new();
+        for (id, links) in &state.links {
+            graph.add_node(id.clone());
+            for parent in &links.parents {
+                if state.links.contains_key(parent) {
+                    graph.add_edge(parent.clone(), id.clone());
+                }
+            }
+            for (child, order) in &links.children {
+                graph.add_edge(id.clone(), child.clone());
+                if let Some(order) = order {
+                    space_child_states.insert(child.clone(), order.clone());
+                }
+            }
         }
 
         // Remove cycles from the graph. This is important because they are not
@@ -684,7 +715,6 @@ impl SpaceService {
         }
 
         state.graph = graph;
-        state.joined_subspaces.update(advertised);
     }
 
     /// Build the 2 levels required for space filters.
@@ -1759,7 +1789,7 @@ mod tests {
         let result =
             space_service.add_child_to_space(child_id.to_owned(), space_id.to_owned()).await;
 
-        error!("result: {:?}", result);
+        tracing::error!("result: {:?}", result);
         // Then the operation succeeds in setting the space child event and the parent
         // event is not attempted.
         assert!(result.is_ok());

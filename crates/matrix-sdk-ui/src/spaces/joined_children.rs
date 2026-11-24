@@ -46,6 +46,8 @@ pub(super) struct ChildStateRead {
 #[derive(Default)]
 pub(super) struct JoinedSubspaceIndex {
     advertised: HashMap<OwnedRoomId, HashMap<OwnedRoomId, SpaceRoomChildState>>,
+    // Reverse advertising links include children that have not joined yet.
+    parents_by_child: HashMap<OwnedRoomId, BTreeSet<OwnedRoomId>>,
     snapshot: Observable<Arc<JoinedSubspaces>>,
 }
 
@@ -54,41 +56,78 @@ impl JoinedSubspaceIndex {
         Observable::subscribe(&self.snapshot)
     }
 
-    pub(super) fn update(&mut self, parents: HashMap<OwnedRoomId, ChildStateRead>) {
-        // The keys come from joined_space_rooms(), independently of whether
-        // individual child-state reads succeeded.
-        let joined: BTreeSet<_> = parents.keys().cloned().collect();
-        self.advertised.retain(|id, _| joined.contains(id));
-        let mut next = JoinedSubspaces::default();
-        for (parent, read) in parents {
-            let links = self.advertised.entry(parent.clone()).or_default();
+    pub(super) fn update(
+        &mut self,
+        removed: Vec<OwnedRoomId>,
+        reads: HashMap<OwnedRoomId, ChildStateRead>,
+    ) {
+        if removed.is_empty() && reads.is_empty() {
+            return;
+        }
+        let mut next = (**self.snapshot).clone();
+        let mut affected = BTreeSet::new();
+
+        for id in removed {
+            if let Some(parents) = self.parents_by_child.get(&id) {
+                affected.extend(parents.iter().cloned());
+            }
+            if let Some(links) = self.advertised.remove(&id) {
+                for child in links.keys() {
+                    self.forget_edge(&id, child);
+                }
+            }
+            next.children.remove(&id);
+            next.provisional_parents.remove(&id);
+        }
+        for (parent, read) in reads {
+            if !self.advertised.contains_key(&parent)
+                && let Some(parents) = self.parents_by_child.get(&parent)
+            {
+                affected.extend(parents.iter().cloned());
+            }
+            let mut links = self.advertised.remove(&parent).unwrap_or_default();
             if read.complete {
+                next.provisional_parents.remove(&parent);
+                for child in links.keys() {
+                    self.forget_edge(&parent, child);
+                }
                 links.clear();
             } else {
                 next.provisional_parents.insert(parent.clone());
             }
             for (child, state) in read.entries {
-                match state {
-                    Some(state) => {
-                        links.insert(child, state);
-                    }
-                    None => {
-                        links.remove(&child);
-                    }
+                if let Some(state) = state {
+                    self.parents_by_child.entry(child.clone()).or_default().insert(parent.clone());
+                    links.insert(child, state);
+                } else if links.remove(&child).is_some() {
+                    self.forget_edge(&parent, &child);
                 }
             }
+            self.advertised.insert(parent.clone(), links);
+            affected.insert(parent);
+        }
 
+        for parent in affected {
+            let Some(links) = self.advertised.get(&parent) else { continue };
             let mut children: Vec<_> = links
                 .iter()
-                .filter(|(child, _)| **child != parent && joined.contains(*child))
+                .filter(|(child, _)| **child != parent && self.advertised.contains_key(*child))
                 .collect();
             children.sort_unstable_by(|(a, a_state), (b, b_state)| {
                 SpaceRoom::compare_rooms((a, Some(a_state)), (b, Some(b_state)))
             });
             next.children.insert(parent, children.into_iter().map(|(id, _)| id.clone()).collect());
         }
-
         Observable::set_if_not_eq(&mut self.snapshot, Arc::new(next));
+    }
+
+    fn forget_edge(&mut self, parent: &OwnedRoomId, child: &OwnedRoomId) {
+        if let Some(parents) = self.parents_by_child.get_mut(child) {
+            parents.remove(parent);
+            if parents.is_empty() {
+                self.parents_by_child.remove(child);
+            }
+        }
     }
 }
 
@@ -192,20 +231,53 @@ mod tests {
         assert!(initial.provisional_parents.is_empty());
         assert_pending!(updates);
 
+        let before = {
+            let state = service.space_state.lock().await;
+            (state.work.child_reads.len(), state.work.graph_builds)
+        };
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(ordinary)
+                    .add_timeline_event(events.text_msg("ordinary traffic"))
+                    .set_unread_notifications_count(
+                        json!({"notification_count":1, "highlight_count":1}),
+                    ),
+            )
+            .await;
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(q)
+                    .add_timeline_event(events.text_msg("ordinary space message"))
+                    .add_account_data(Raw::<ruma::events::AnyRoomAccountDataEvent>::from_json(
+                        serde_json::value::to_raw_value(
+                            &json!({"type":"m.fully_read","content":{"event_id":"$read"}}),
+                        )
+                        .unwrap(),
+                    )),
+            )
+            .await;
+
         // The room set stays fixed while the first parent's order changes.
         server
             .sync_room(
                 &client,
-                JoinedRoomBuilder::new(p).add_state_event(child_event(
-                    a,
-                    json!({"via":["localhost"],"order":"a"}),
-                    50,
-                )),
+                JoinedRoomBuilder::new(p).add_timeline_event(
+                    child_event(a, json!({"via":["localhost"],"order":"a"}), 50)
+                        .cast::<ruma::events::AnySyncTimelineEvent>(),
+                ),
             )
             .await;
         let next = updates.next().await.unwrap();
         assert_eq!(next.children[p], [a, b, c, d]);
         assert_eq!(next.children[q], [a, b]);
+
+        {
+            let state = service.space_state.lock().await;
+            assert_eq!(&state.work.child_reads[before.0..], &[p]);
+            assert_eq!(state.work.graph_builds - before.1, 1);
+        }
 
         let mut redaction = serde_json::to_value(child_event(d, json!({}), 63)).unwrap();
         redaction["unsigned"] = json!({"redacted_because": {
@@ -237,6 +309,62 @@ mod tests {
         assert_pending!(updates);
     }
 
+    #[async_test]
+    async fn test_missed_link_edit_is_recovered_from_the_local_store() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let user = client.user_id().unwrap();
+        let events = EventFactory::new().sender(user);
+        let parent = room_id!("!parent:localhost");
+        let child = room_id!("!child:localhost");
+        let ordinary = room_id!("!ordinary:localhost");
+        for id in [parent, child] {
+            server
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(id)
+                        .add_state_event(events.create(user, RoomVersionId::V11).with_space_type()),
+                )
+                .await;
+        }
+        let service = SpaceService::new(client.clone()).await;
+        let mut subspaces = service.subscribe_to_joined_subspaces().await;
+        assert!(subspaces.next_now().children[parent].is_empty());
+        let locked = service.space_state.lock().await;
+        let before = locked.work.child_reads.len();
+        // Hold the consumer while exceeding the SDK's 32-batch broadcast
+        // capacity. The only link event is older than the retained batches.
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(ordinary).add_timeline_event(events.text_msg("first batch")),
+            )
+            .await;
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(parent).add_state_event(child_event(
+                    child,
+                    json!({"via":["localhost"]}),
+                    1,
+                )),
+            )
+            .await;
+        for _ in 0..40 {
+            server
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(ordinary)
+                        .add_timeline_event(events.text_msg("later batch")),
+                )
+                .await;
+        }
+        drop(locked);
+        assert_eq!(subspaces.next().await.unwrap().children[parent], [child]);
+        let state = service.space_state.lock().await;
+        assert!(state.work.child_reads[before..].contains(&child.to_owned()));
+    }
+
     #[test]
     fn partial_and_failed_reads_retain_only_current_joined_links_and_apply_tombstones() {
         let parent = room_id!("!p:here");
@@ -255,7 +383,9 @@ mod tests {
             let mut rooms: HashMap<_, _> =
                 children.iter().map(|id| ((*id).to_owned(), read(true, vec![]))).collect();
             rooms.insert(parent.to_owned(), parent_read);
-            index.update(rooms);
+            let removed =
+                index.advertised.keys().filter(|id| !rooms.contains_key(*id)).cloned().collect();
+            index.update(removed, rooms);
         };
 
         let mut index = JoinedSubspaceIndex::default();
