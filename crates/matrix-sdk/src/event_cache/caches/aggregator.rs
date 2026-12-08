@@ -18,6 +18,7 @@ use std::{
 };
 
 use matrix_sdk_base::{
+    event_cache::Event,
     serde_helpers::{extract_redaction_target, extract_relation, extract_thread_root},
     sync::Timeline,
 };
@@ -144,27 +145,34 @@ pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
                 // Otherwise, this event might be a redaction that applies to a thread.
                 else if let Some(redaction_target) =
                     extract_redaction_target(event.raw(), redaction_rules)
-                    && match &maybe_room {
-                        Some(room) => room.find_event(&redaction_target).await?.is_some(),
-                        None => false,
-                    }
                 {
-                    // The redacted event exists (in the room, because it
-                    // contains _all_ the events) **but** the event has been
-                    // redacted (in the room). It's no more possible to extract
-                    // its thread root (because this information has been
-                    // removed).
-                    //
-                    // But we need to know if the event is part of a thread to
-                    // apply the redaction in the thread too. No other choice
-                    // than doing a full search…
+                    // First resolve redactions targeting events arriving in the
+                    // same sync batch (including brand-new threads not yet in
+                    // `existing_threads` and new replies/relations not yet
+                    // persisted into a thread linked chunk).
+                    let mut associated_thread_root = find_thread_root_for_same_batch_redaction(
+                        &redaction_target,
+                        &timeline.events,
+                        &timeline.events[nth + 1..],
+                        &new_events_by_thread,
+                        &existing_threads,
+                    );
 
-                    let mut associated_thread_root = None;
-
-                    for thread in existing_threads.values() {
-                        if thread.find_event(&redaction_target).await?.is_some() {
-                            associated_thread_root = Some(thread.thread_id.clone());
-                            break;
+                    // If not found in the current batch, check whether the
+                    // redacted event already exists in the room (where it has
+                    // already been redacted, stripping `m.relates_to`), and if
+                    // so search existing thread caches.
+                    if associated_thread_root.is_none()
+                        && match &maybe_room {
+                            Some(room) => room.find_event(&redaction_target).await?.is_some(),
+                            None => false,
+                        }
+                    {
+                        for thread in existing_threads.values() {
+                            if thread.find_event(&redaction_target).await?.is_some() {
+                                associated_thread_root = Some(thread.thread_id.clone());
+                                break;
+                            }
                         }
                     }
 
@@ -190,6 +198,74 @@ pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
     }
 
     Ok(new_events_by_thread)
+}
+
+fn find_thread_root_for_same_batch_redaction(
+    redaction_target: &EventId,
+    all_events: &[Event],
+    remaining_events: &[Event],
+    new_events_by_thread: &HashMap<OwnedEventId, (Timeline, MaybeReceiptEventContent)>,
+    existing_threads: &HashMap<OwnedEventId, ThreadEventCacheState>,
+) -> Option<OwnedEventId> {
+    if new_events_by_thread.contains_key(redaction_target) {
+        return Some(redaction_target.to_owned());
+    }
+
+    if let Some(thread_root) = find_event_in_new_threads(redaction_target, new_events_by_thread) {
+        return Some(thread_root);
+    }
+
+    for candidate in remaining_events {
+        if extract_thread_root(candidate.raw()).as_deref() == Some(redaction_target) {
+            return Some(redaction_target.to_owned());
+        }
+
+        if candidate.event_id() == Some(redaction_target) {
+            if existing_threads.contains_key(redaction_target) {
+                return Some(redaction_target.to_owned());
+            }
+
+            if let Some(thread_root) = extract_thread_root(candidate.raw()) {
+                return Some(thread_root);
+            }
+
+            if let Some((_, related_id)) = extract_relation(candidate.raw()) {
+                if new_events_by_thread.contains_key(&related_id)
+                    || existing_threads.contains_key(&related_id)
+                {
+                    return Some(related_id);
+                }
+
+                if let Some(thread_root) =
+                    find_event_in_new_threads(&related_id, new_events_by_thread)
+                {
+                    return Some(thread_root);
+                }
+
+                if let Some(parent) =
+                    all_events.iter().find(|ev| ev.event_id() == Some(related_id.as_ref()))
+                    && let Some(thread_root) = extract_thread_root(parent.raw())
+                {
+                    return Some(thread_root);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn find_event_in_new_threads(
+    event_id: &EventId,
+    new_events_by_thread: &HashMap<OwnedEventId, (Timeline, MaybeReceiptEventContent)>,
+) -> Option<OwnedEventId> {
+    new_events_by_thread.iter().find_map(|(thread_root, (thread_timeline, _))| {
+        thread_timeline
+            .events
+            .iter()
+            .any(|ev| ev.event_id() == Some(event_id))
+            .then(|| thread_root.clone())
+    })
 }
 
 pub fn aggregate_timeline_for_pinned_events(

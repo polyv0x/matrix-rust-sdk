@@ -1875,4 +1875,149 @@ mod timed_tests {
         tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
     }
 
+    #[async_test]
+    async fn test_same_batch_sync_redaction_redacts_thread_linked_chunk() {
+        use matrix_sdk_base::sync::JoinedRoomUpdate;
+
+        let room_id = room_id!("!r_redact");
+        let thread_root = event_id!("$root");
+        let peer_reply_id = event_id!("$peer_r1");
+        let own_reply_id = event_id!("$own_r2");
+        let own_redaction_id = event_id!("$red_r2");
+        let later_reply_id = event_id!("$own_r3");
+        let later_redaction_id = event_id!("$red_r3");
+
+        let ooo_root = event_id!("$ooo_root");
+        let ooo_reply_id = event_id!("$ooo_r1");
+        let ooo_redaction_id = event_id!("$ooo_red");
+
+        let own = User::Default;
+        let peer = User::Alice;
+        let f = EventFactory::new().room(room_id);
+        let event_cache_store = Arc::new(MemoryStore::new());
+
+        let client = MockClientBuilder::new(None)
+            .on_builder(|builder| {
+                builder
+                    .store_config(
+                        StoreConfig::new(CrossProcessLockConfig::multi_process("redact"))
+                            .event_cache_store(event_cache_store.clone()),
+                    )
+                    .with_threading_support(ThreadingSupport::Enabled {
+                        with_subscriptions: false,
+                    })
+            })
+            .build()
+            .await;
+
+        let event_cache = client.event_cache().unwrap();
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        let caches = event_cache.inner.all_caches_for_room(room_id).await.unwrap();
+
+        // Initial sync batch containing thread root, peer reply, own reply, and
+        // redaction of own reply (plus an out-of-order redaction preceding its
+        // target thread reply).
+        let initial_timeline = Timeline {
+            limited: false,
+            prev_batch: Some("pb0".to_owned()),
+            events: vec![
+                f.text_msg("root").sender(peer).event_id(thread_root).into_event(),
+                f.text_msg("peer mention")
+                    .sender(peer)
+                    .event_id(peer_reply_id)
+                    .in_thread(thread_root, thread_root)
+                    .into_event(),
+                f.text_msg("own reply")
+                    .sender(own)
+                    .event_id(own_reply_id)
+                    .in_thread(thread_root, peer_reply_id)
+                    .into_event(),
+                f.redaction(own_reply_id).sender(own).event_id(own_redaction_id).into_event(),
+                f.text_msg("ooo root").sender(peer).event_id(ooo_root).into_event(),
+                f.redaction(ooo_reply_id).sender(own).event_id(ooo_redaction_id).into_event(),
+                f.text_msg("ooo reply")
+                    .sender(own)
+                    .event_id(ooo_reply_id)
+                    .in_thread(ooo_root, ooo_root)
+                    .into_event(),
+            ],
+        };
+
+        caches
+            .handle_joined_room_update(JoinedRoomUpdate {
+                timeline: initial_timeline,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Helper to assert whether an event ID is redacted in a slice of events.
+        let is_redacted_in = |events: &[matrix_sdk_base::event_cache::Event], id| {
+            let ev = events.iter().find(|e| e.event_id() == Some(id)).expect("event missing");
+            ev.raw().deserialize().unwrap().is_redacted()
+        };
+
+        // Room cache sees `own_reply_id` and `ooo_reply_id` redacted.
+        let room_events = caches.room().events().await.unwrap();
+        assert!(!is_redacted_in(&room_events, peer_reply_id));
+        assert!(is_redacted_in(&room_events, own_reply_id));
+        assert!(is_redacted_in(&room_events, ooo_reply_id));
+
+        // Thread cache (in memory AND persisted store) also sees `own_reply_id`
+        // redacted, while `peer_reply_id` stays unredacted. Drop the `caches.thread`
+        // read guards before calling `handle_joined_room_update` again (which
+        // acquires a write lock on `caches.threads`).
+        {
+            let thread_cache = caches.thread(thread_root.to_owned()).await.unwrap();
+            let (thread_events, _) = thread_cache.subscribe().await.unwrap();
+            assert!(!is_redacted_in(&thread_events, peer_reply_id));
+            assert!(is_redacted_in(&thread_events, own_reply_id));
+        }
+
+        {
+            let ooo_thread_cache = caches.thread(ooo_root.to_owned()).await.unwrap();
+            let (ooo_events, _) = ooo_thread_cache.subscribe().await.unwrap();
+            assert!(is_redacted_in(&ooo_events, ooo_reply_id));
+        }
+
+        let persisted_thread_events: Vec<_> = event_cache_store
+            .load_all_chunks(LinkedChunkId::Thread(room_id, thread_root))
+            .await
+            .unwrap()
+            .into_iter()
+            .flat_map(|chunk| match chunk.content {
+                ChunkContent::Items(items) => items,
+                ChunkContent::Gap(_) => Vec::new(),
+            })
+            .collect();
+        assert!(is_redacted_in(&persisted_thread_events, own_reply_id));
+
+        // Subsequent sync batch adding a new reply and its redaction to the
+        // existing thread also redacts inside `LinkedChunkId::Thread`.
+        caches
+            .handle_joined_room_update(JoinedRoomUpdate {
+                timeline: Timeline {
+                    limited: false,
+                    prev_batch: Some("pb1".to_owned()),
+                    events: vec![
+                        f.text_msg("later reply")
+                            .sender(own)
+                            .event_id(later_reply_id)
+                            .in_thread(thread_root, peer_reply_id)
+                            .into_event(),
+                        f.redaction(later_reply_id)
+                            .sender(own)
+                            .event_id(later_redaction_id)
+                            .into_event(),
+                    ],
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let thread_cache = caches.thread(thread_root.to_owned()).await.unwrap();
+        let (thread_events_after, _) = thread_cache.subscribe().await.unwrap();
+        assert!(is_redacted_in(&thread_events_after, later_reply_id));
+    }
 }
