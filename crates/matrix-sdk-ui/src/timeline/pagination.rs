@@ -17,7 +17,7 @@ use std::pin::pin;
 use async_rx::StreamExt as _;
 use async_stream::stream;
 use futures_core::Stream;
-use futures_util::{StreamExt as _, pin_mut};
+use futures_util::StreamExt as _;
 use matrix_sdk::event_cache::{PaginationStatus, PaginationUpdateId, RoomPagination};
 use tracing::instrument;
 

@@ -75,7 +75,7 @@ async fn test_additional_required_state_is_requested_and_refreshed() {
         .unwrap();
     let room_list = service.room_list_service();
     let sync = room_list.sync();
-    pin_mut!(sync);
+    futures_util::pin_mut!(sync);
 
     for (round, content) in [
         json!({ "url": "mxc://example.org/first" }),

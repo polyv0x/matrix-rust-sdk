@@ -161,7 +161,6 @@ async fn test_non_empty_back_pagination_is_applied_before_returning() {
     let room_id = room_id!("!a98sd12bjh:example.org");
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
-    client.event_cache().subscribe().unwrap();
 
     let room = server
         .sync_room(
@@ -177,7 +176,7 @@ async fn test_non_empty_back_pagination_is_applied_before_returning() {
     let _mock = server
         .mock_room_messages()
         .match_from("previous-batch")
-        .respond_with(ResponseTemplate::new(200).set_body_json(&*ROOM_MESSAGES_BATCH_1))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(&*ROOM_MESSAGES_BATCH_1))
         .mock_once()
         .named("messages_batch_1")
         .mount_as_scoped()

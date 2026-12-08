@@ -331,6 +331,7 @@ mod tests {
                 f.text_msg("recent").server_ts(ts_ago(Duration::from_secs(60))).into_event(),
                 f.text_msg("older").server_ts(ts_ago(WEEK)).into_event(),
             ],
+            update_ids: Vec::new(),
         };
 
         // Oldest event is a week old, under the two-week bound → keep going.
@@ -396,7 +397,7 @@ mod tests {
         assert_let_timeout!(
             Ok(RoomEventCacheUpdate::UpdateTimelineEvents(update)) = room_cache_updates.recv()
         );
-        assert_matches!(update.origin, EventsOrigin::Pagination);
+        assert_matches!(update.origin, EventsOrigin::Pagination(_));
 
         let mut room_events = room_events.into();
         for diff in update.diffs {

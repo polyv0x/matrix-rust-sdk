@@ -265,7 +265,7 @@ async fn test_fetched_in_reply_to_details_apply_latest_edit() {
         .match_event_id()
         .ok(f
             .text_msg("before edit")
-            .sender(*ALICE)
+            .sender(User::Alice)
             .event_id(original_event_id)
             .server_ts(MilliSecondsSinceUnixEpoch(UInt::new(1).unwrap()))
             .into())
@@ -275,7 +275,7 @@ async fn test_fetched_in_reply_to_details_apply_latest_edit() {
 
     let older_edit = f
         .text_msg("* intermediate edit")
-        .sender(*ALICE)
+        .sender(User::Alice)
         .event_id(older_edit_event_id)
         .server_ts(MilliSecondsSinceUnixEpoch(UInt::new(2).unwrap()))
         .edit(
@@ -285,7 +285,7 @@ async fn test_fetched_in_reply_to_details_apply_latest_edit() {
         .into_raw_timeline();
     let latest_edit = f
         .text_msg("* after edit")
-        .sender(*ALICE)
+        .sender(User::Alice)
         .event_id(latest_edit_event_id)
         .server_ts(MilliSecondsSinceUnixEpoch(UInt::new(3).unwrap()))
         .edit(original_event_id, RoomMessageEventContentWithoutRelation::text_plain("after edit"))
@@ -306,7 +306,7 @@ async fn test_fetched_in_reply_to_details_apply_latest_edit() {
             JoinedRoomBuilder::new(room_id).add_timeline_event(
                 f.text_msg("reply")
                     .reply_to(original_event_id)
-                    .sender(*BOB)
+                    .sender(User::Bob)
                     .event_id(reply_event_id),
             ),
         )
