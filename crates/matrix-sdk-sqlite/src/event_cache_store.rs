@@ -2517,6 +2517,72 @@ mod encrypted_tests {
             "The single event we found should be the edit event"
         );
     }
+
+    #[async_test]
+    async fn test_coalesce_adjacent_single_item_chunks_roundtrip() {
+        use matrix_sdk_base::{
+            event_cache::{Event, Gap},
+            linked_chunk::{ChunkContent, ChunkIdentifier, LinkedChunk, LinkedChunkId, Position, Update},
+        };
+        use matrix_sdk_test::User;
+
+        let dir = tempdir().unwrap();
+        let store = SqliteEventCacheStore::open(dir.path(), None).await.unwrap();
+        let room_id = room_id!("!coalesce:matrix.org");
+        let thread_id = event_id!("$root:matrix.org");
+        let linked_chunk_id = LinkedChunkId::Thread(room_id, thread_id);
+
+        let f = EventFactory::new().room(room_id).sender(User::Alice);
+        let ev1 = f.text_msg("one").event_id(event_id!("$ev1:matrix.org")).into_event();
+        let ev2 = f.text_msg("two").event_id(event_id!("$ev2:matrix.org")).into_event();
+        let ev3 = f.text_msg("three").event_id(event_id!("$ev3:matrix.org")).into_event();
+
+        let mut linked_chunk = LinkedChunk::<10, Event, Gap>::new_with_update_history();
+        linked_chunk.push_items_back([ev1.clone()]);
+        linked_chunk.push_gap_back(Gap { token: "g1".to_owned() });
+        linked_chunk.push_items_back([ev2.clone()]);
+        linked_chunk.push_gap_back(Gap { token: "g2".to_owned() });
+        linked_chunk.push_items_back([ev3.clone()]);
+        let gap_ids: Vec<_> =
+            linked_chunk.chunks().filter(|c| c.is_gap()).map(|c| c.identifier()).collect();
+        for gap_id in gap_ids {
+            linked_chunk.remove_empty_chunk_at(gap_id).unwrap();
+        }
+
+        store
+            .handle_linked_chunk_updates(linked_chunk_id, linked_chunk.updates().unwrap().take())
+            .await
+            .unwrap();
+        assert_eq!(store.load_all_chunks(linked_chunk_id).await.unwrap().len(), 3);
+
+        assert_eq!(linked_chunk.coalesce_adjacent_single_item_chunks(), 2);
+        let coalesce_updates = linked_chunk.updates().unwrap().take();
+        assert!(coalesce_updates.iter().any(|u| matches!(
+            u,
+            Update::DetachLastItems { at } if *at == Position::new(ChunkIdentifier::new(2), 0)
+        )));
+
+        store.handle_linked_chunk_updates(linked_chunk_id, coalesce_updates).await.unwrap();
+
+        let reloaded = store.load_all_chunks(linked_chunk_id).await.unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].previous, None);
+        assert_eq!(reloaded[0].next, None);
+        match &reloaded[0].content {
+            ChunkContent::Items(items) => {
+                let ids: Vec<_> = items.iter().filter_map(|e| e.event_id()).collect();
+                assert_eq!(
+                    ids,
+                    vec![
+                        event_id!("$ev1:matrix.org"),
+                        event_id!("$ev2:matrix.org"),
+                        event_id!("$ev3:matrix.org"),
+                    ]
+                );
+            }
+            ChunkContent::Gap(_) => panic!("expected coalesced items chunk"),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -98,26 +98,36 @@ impl RoomEventCacheLinkedChunkUpdate {
     /// Return all the new events propagated by this update, in topological
     /// order.
     pub fn events(self) -> impl DoubleEndedIterator<Item = Event> {
-        use itertools::Either;
-        self.updates.into_iter().flat_map(|update| match update {
-            linked_chunk::Update::PushItems { items, .. } => {
-                Either::Left(Either::Left(items.into_iter()))
+        let mut reattaching = false;
+        let mut events = Vec::new();
+
+        for update in self.updates {
+            match update {
+                linked_chunk::Update::StartReattachItems => {
+                    reattaching = true;
+                }
+                linked_chunk::Update::EndReattachItems => {
+                    reattaching = false;
+                }
+                linked_chunk::Update::PushItems { items, .. } if !reattaching => {
+                    events.extend(items);
+                }
+                linked_chunk::Update::ReplaceItem { item, .. } => {
+                    events.push(item);
+                }
+                linked_chunk::Update::PushItems { .. }
+                | linked_chunk::Update::RemoveItem { .. }
+                | linked_chunk::Update::DetachLastItems { .. }
+                | linked_chunk::Update::NewItemsChunk { .. }
+                | linked_chunk::Update::NewGapChunk { .. }
+                | linked_chunk::Update::RemoveChunk(..)
+                | linked_chunk::Update::Clear => {
+                    // All these updates don't contain any new event.
+                }
             }
-            linked_chunk::Update::ReplaceItem { item, .. } => {
-                Either::Left(Either::Right(std::iter::once(item)))
-            }
-            linked_chunk::Update::RemoveItem { .. }
-            | linked_chunk::Update::DetachLastItems { .. }
-            | linked_chunk::Update::StartReattachItems
-            | linked_chunk::Update::EndReattachItems
-            | linked_chunk::Update::NewItemsChunk { .. }
-            | linked_chunk::Update::NewGapChunk { .. }
-            | linked_chunk::Update::RemoveChunk(..)
-            | linked_chunk::Update::Clear => {
-                // All these updates don't contain any new event.
-                Either::Right(std::iter::empty())
-            }
-        })
+        }
+
+        events.into_iter()
     }
 }
 

@@ -1041,21 +1041,34 @@ mod timed_tests {
         let event_factory = EventFactory::new().room(room_id).sender(user_id);
 
         let thread_root = event_id!("$t0");
+        let thread_event_id_0a = event_id!("$t0_ev0a");
         let thread_event_id_0 = event_id!("$t0_ev0");
+        let thread_event_id_1a = event_id!("$t0_ev1a");
         let thread_event_id_1 = event_id!("$t0_ev1");
 
+        let thread_event_0a = event_factory
+            .text_msg("reblochon")
+            .event_id(thread_event_id_0a)
+            .in_thread(thread_root, thread_root)
+            .into_event();
         let thread_event_0 = event_factory
             .text_msg("comté")
             .event_id(thread_event_id_0)
-            .in_thread(thread_root, thread_root)
+            .in_thread(thread_root, thread_event_id_0a)
+            .into_event();
+        let thread_event_1a = event_factory
+            .text_msg("beaufort")
+            .event_id(thread_event_id_1a)
+            .in_thread(thread_root, thread_event_id_0)
             .into_event();
         let thread_event_1 = event_factory
             .text_msg("morbier")
             .event_id(thread_event_id_1)
-            .in_thread(thread_root, thread_event_id_0)
+            .in_thread(thread_root, thread_event_id_1a)
             .into_event();
 
-        // The storage shared by the two clients.
+        // The storage shared by the two clients (2 items per chunk so
+        // single-item coalescing does not merge them during back-pagination).
         let event_cache_store = MemoryStore::new();
         event_cache_store
             .handle_linked_chunk_updates(
@@ -1068,7 +1081,7 @@ mod timed_tests {
                     },
                     Update::PushItems {
                         at: Position::new(ChunkIdentifier::new(0), 0),
-                        items: vec![thread_event_0],
+                        items: vec![thread_event_0a, thread_event_0],
                     },
                     Update::NewItemsChunk {
                         previous: Some(ChunkIdentifier::new(0)),
@@ -1077,7 +1090,7 @@ mod timed_tests {
                     },
                     Update::PushItems {
                         at: Position::new(ChunkIdentifier::new(1), 0),
-                        items: vec![thread_event_1],
+                        items: vec![thread_event_1a, thread_event_1],
                     },
                 ],
             )
@@ -1137,22 +1150,29 @@ mod timed_tests {
             let (initial_updates, mut updates_stream) =
                 thread_event_cache_p0.subscribe().await.unwrap();
 
-            // Initial updates contain `thread_event_id_1` only.
-            assert_eq!(initial_updates.len(), 1);
-            assert_eq!(initial_updates[0].event_id(), Some(thread_event_id_1));
+            // Initial updates contain chunk 1 only.
+            assert_eq!(initial_updates.len(), 2);
+            assert_eq!(initial_updates[0].event_id(), Some(thread_event_id_1a));
+            assert_eq!(initial_updates[1].event_id(), Some(thread_event_id_1));
             assert!(updates_stream.is_empty());
 
-            // Load one more event with a backpagination.
+            // Load chunk 0 with a backpagination.
             thread_event_cache.pagination().run_backwards_once(1).await.unwrap();
 
-            // A new update for `ev_id_0` must be present.
+            // A new update for chunk 0 must be present.
             assert_matches!(
                 updates_stream.recv().await.unwrap(),
                 ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. }) => {
-                    assert_eq!(diffs.len(), 1, "{diffs:#?}");
+                    assert_eq!(diffs.len(), 2, "{diffs:#?}");
                     assert_matches!(
                         &diffs[0],
                         VectorDiff::Insert { index: 0, value: event } => {
+                            assert_eq!(event.event_id(), Some(thread_event_id_0a));
+                        }
+                    );
+                    assert_matches!(
+                        &diffs[1],
+                        VectorDiff::Insert { index: 1, value: event } => {
                             assert_eq!(event.event_id(), Some(thread_event_id_0));
                         }
                     );
@@ -1168,22 +1188,29 @@ mod timed_tests {
             let (initial_updates, mut updates_stream) =
                 thread_event_cache_p1.subscribe().await.unwrap();
 
-            // Initial updates contain `thread_event_id_1` only.
-            assert_eq!(initial_updates.len(), 1);
-            assert_eq!(initial_updates[0].event_id(), Some(thread_event_id_1));
+            // Initial updates contain chunk 1 only.
+            assert_eq!(initial_updates.len(), 2);
+            assert_eq!(initial_updates[0].event_id(), Some(thread_event_id_1a));
+            assert_eq!(initial_updates[1].event_id(), Some(thread_event_id_1));
             assert!(updates_stream.is_empty());
 
-            // Load one more event with a backpagination.
+            // Load chunk 0 with a backpagination.
             thread_event_cache.pagination().run_backwards_once(1).await.unwrap();
 
-            // A new update for `thread_event_id_0` must be present.
+            // A new update for chunk 0 must be present.
             assert_matches!(
                 updates_stream.recv().await.unwrap(),
                 ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. }) => {
-                    assert_eq!(diffs.len(), 1, "{diffs:#?}");
+                    assert_eq!(diffs.len(), 2, "{diffs:#?}");
                     assert_matches!(
                         &diffs[0],
                         VectorDiff::Insert { index: 0, value: event } => {
+                            assert_eq!(event.event_id(), Some(thread_event_id_0a));
+                        }
+                    );
+                    assert_matches!(
+                        &diffs[1],
+                        VectorDiff::Insert { index: 1, value: event } => {
                             assert_eq!(event.event_id(), Some(thread_event_id_0));
                         }
                     );
@@ -1202,14 +1229,11 @@ mod timed_tests {
                 let thread_event_cache = &thread_event_cache_p0;
                 let updates_stream = &mut updates_stream_p0;
 
-                // `thread_event_id_1` must be loaded in memory, just like
-                // before. However, `thread_event_id_0` must NOT be loaded in
-                // memory. It WAS loaded, but the state has been reloaded to its
-                // last chunk.
                 let (initial_updates, _) = thread_event_cache.subscribe().await.unwrap();
 
-                assert_eq!(initial_updates.len(), 1);
-                assert_eq!(initial_updates[0].event_id(), Some(thread_event_id_1));
+                assert_eq!(initial_updates.len(), 2);
+                assert_eq!(initial_updates[0].event_id(), Some(thread_event_id_1a));
+                assert_eq!(initial_updates[1].event_id(), Some(thread_event_id_1));
 
                 // The reload can be observed via the updates too.
                 assert_matches!(
@@ -1220,8 +1244,9 @@ mod timed_tests {
                         assert_matches!(
                             &diffs[1],
                             VectorDiff::Append { values: events } => {
-                                assert_eq!(events.len(), 1);
-                                assert_eq!(events[0].event_id(), Some(thread_event_id_1));
+                                assert_eq!(events.len(), 2);
+                                assert_eq!(events[0].event_id(), Some(thread_event_id_1a));
+                                assert_eq!(events[1].event_id(), Some(thread_event_id_1));
                             }
                         );
                     }
@@ -1230,22 +1255,28 @@ mod timed_tests {
                     updates_stream.recv().await.unwrap(),
                     ThreadEventCacheUpdate::UpdateSummary(summary) => {
                         assert_eq!(summary.latest_reply.as_deref(), Some(thread_event_id_1));
-                        assert_eq!(summary.num_replies, 2);
+                        assert_eq!(summary.num_replies, 4);
                     }
                 );
 
-                // Load one more event with a backpagination.
+                // Load chunk 0 with a backpagination.
                 thread_event_cache.pagination().run_backwards_once(1).await.unwrap();
 
-                // `thread_event_id_0` must now be loaded in memory. The
-                // pagination can be observed via the updates.
+                // Chunk 0 must now be loaded in memory. The pagination can be
+                // observed via the updates.
                 assert_matches!(
                     updates_stream.recv().await.unwrap(),
                     ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. }) => {
-                        assert_eq!(diffs.len(), 1, "{diffs:#?}");
+                        assert_eq!(diffs.len(), 2, "{diffs:#?}");
                         assert_matches!(
                             &diffs[0],
                             VectorDiff::Insert { index: 0, value: event } => {
+                                assert_eq!(event.event_id(), Some(thread_event_id_0a));
+                            }
+                        );
+                        assert_matches!(
+                            &diffs[1],
+                            VectorDiff::Insert { index: 1, value: event } => {
                                 assert_eq!(event.event_id(), Some(thread_event_id_0));
                             }
                         );
@@ -1262,14 +1293,11 @@ mod timed_tests {
                 let thread_event_cache = &thread_event_cache_p1;
                 let updates_stream = &mut updates_stream_p1;
 
-                // `thread_event_id_1` must be loaded in memory, just like
-                // before. However, `thread_event_id_0` must NOT be loaded in
-                // memory. It WAS loaded, but the state has shrunk to its last
-                // chunk.
                 let (initial_updates, _) = thread_event_cache.subscribe().await.unwrap();
 
-                assert_eq!(initial_updates.len(), 1);
-                assert_eq!(initial_updates[0].event_id(), Some(thread_event_id_1));
+                assert_eq!(initial_updates.len(), 2);
+                assert_eq!(initial_updates[0].event_id(), Some(thread_event_id_1a));
+                assert_eq!(initial_updates[1].event_id(), Some(thread_event_id_1));
 
                 // The reload can be observed via the updates too.
                 assert_matches!(
@@ -1280,8 +1308,9 @@ mod timed_tests {
                         assert_matches!(
                             &diffs[1],
                             VectorDiff::Append { values: events } => {
-                                assert_eq!(events.len(), 1);
-                                assert_eq!(events[0].event_id(), Some(thread_event_id_1));
+                                assert_eq!(events.len(), 2);
+                                assert_eq!(events[0].event_id(), Some(thread_event_id_1a));
+                                assert_eq!(events[1].event_id(), Some(thread_event_id_1));
                             }
                         );
                     }
@@ -1290,22 +1319,28 @@ mod timed_tests {
                     updates_stream.recv().await.unwrap(),
                     ThreadEventCacheUpdate::UpdateSummary(summary) => {
                         assert_eq!(summary.latest_reply.as_deref(), Some(thread_event_id_1));
-                        assert_eq!(summary.num_replies, 2);
+                        assert_eq!(summary.num_replies, 4);
                     }
                 );
 
-                // Load one more event with a backpagination.
+                // Load chunk 0 with a backpagination.
                 thread_event_cache.pagination().run_backwards_once(1).await.unwrap();
 
-                // `thread_event_id_0` must now be loaded in memory. The
-                // pagination can be observed via the updates.
+                // Chunk 0 must now be loaded in memory. The pagination can be
+                // observed via the updates.
                 assert_matches!(
                     updates_stream.recv().await.unwrap(),
                     ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. }) => {
-                        assert_eq!(diffs.len(), 1, "{diffs:#?}");
+                        assert_eq!(diffs.len(), 2, "{diffs:#?}");
                         assert_matches!(
                             &diffs[0],
                             VectorDiff::Insert { index: 0, value: event } => {
+                                assert_eq!(event.event_id(), Some(thread_event_id_0a));
+                            }
+                        );
+                        assert_matches!(
+                            &diffs[1],
+                            VectorDiff::Insert { index: 1, value: event } => {
                                 assert_eq!(event.event_id(), Some(thread_event_id_0));
                             }
                         );
@@ -1581,4 +1616,116 @@ mod timed_tests {
             assert_eq!(token, "pb_limited");
         });
     }
+
+    #[async_test]
+    async fn test_thread_coalesces_adjacent_single_item_chunks_on_disk_load() {
+        let room_id = room_id!("!r0");
+        let thread_id = event_id!("$t0");
+        let ev0_id = event_id!("$ev0");
+        let ev1_id = event_id!("$ev1");
+
+        let f = EventFactory::new().room(room_id).sender(User::Alice);
+        let root = f.text_msg("root").event_id(thread_id).into_event();
+        let ev0 = f.text_msg("r1").event_id(ev0_id).in_thread(thread_id, thread_id).into_event();
+        let ev1 = f.text_msg("r2").event_id(ev1_id).in_thread(thread_id, ev0_id).into_event();
+
+        let event_cache_store = Arc::new(MemoryStore::new());
+        event_cache_store
+            .handle_linked_chunk_updates(
+                LinkedChunkId::Thread(room_id, thread_id),
+                vec![
+                    Update::NewItemsChunk {
+                        previous: None,
+                        new: ChunkIdentifier::new(0),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(0), 0),
+                        items: vec![root],
+                    },
+                    Update::NewItemsChunk {
+                        previous: Some(ChunkIdentifier::new(0)),
+                        new: ChunkIdentifier::new(1),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(1), 0),
+                        items: vec![ev0],
+                    },
+                    Update::NewItemsChunk {
+                        previous: Some(ChunkIdentifier::new(1)),
+                        new: ChunkIdentifier::new(2),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(2), 0),
+                        items: vec![ev1],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let client = MockClientBuilder::new(None)
+            .on_builder(|builder| {
+                builder.store_config(
+                    StoreConfig::new(CrossProcessLockConfig::multi_process("holder"))
+                        .event_cache_store(event_cache_store.clone()),
+                )
+            })
+            .build()
+            .await;
+
+        let event_cache = client.event_cache().unwrap();
+        let mut linked_chunk_updates = event_cache.inner.linked_chunk_update_sender.subscribe();
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+
+        let (thread_cache, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
+        let (initial, mut stream) = thread_cache.subscribe().await.unwrap();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].event_id(), Some(ev1_id));
+
+        let outcome1 = thread_cache.pagination().run_backwards_once(20).await.unwrap();
+        assert!(!outcome1.reached_start);
+        assert_let_timeout!(
+            Ok(ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. })) =
+                stream.recv()
+        );
+        assert_eq!(diffs.len(), 1);
+        assert_matches!(&diffs[0], VectorDiff::Insert { index: 0, value } => {
+            assert_eq!(value.event_id(), Some(ev0_id));
+        });
+        // Reattached items during coalescing must not surface as new events.
+        let lc_up = linked_chunk_updates.try_recv().unwrap();
+        assert_eq!(lc_up.events().count(), 0);
+
+        let outcome2 = thread_cache.pagination().run_backwards_once(20).await.unwrap();
+        assert!(outcome2.reached_start);
+        assert_let_timeout!(
+            Ok(ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. })) =
+                stream.recv()
+        );
+        assert_eq!(diffs.len(), 1);
+        assert_matches!(&diffs[0], VectorDiff::Insert { index: 0, value } => {
+            assert_eq!(value.event_id(), Some(thread_id));
+        });
+        assert!(stream.is_empty());
+
+        let persisted = event_cache_store
+            .load_all_chunks(LinkedChunkId::Thread(room_id, thread_id))
+            .await
+            .unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_matches!(&persisted[0].content, ChunkContent::Items(items) => {
+            let ids: Vec<_> = items.iter().filter_map(|e| e.event_id()).collect();
+            assert_eq!(ids, vec![thread_id, ev0_id, ev1_id]);
+        });
+
+        let state = thread_cache.inner.state.read().await.unwrap();
+        assert_eq!(state.thread_linked_chunk().chunks().count(), 1);
+        for (idx, (pos, _)) in state.thread_linked_chunk().events().enumerate() {
+            assert_eq!(state.thread_linked_chunk().event_order(pos), Some(idx));
+        }
+    }
+
 }

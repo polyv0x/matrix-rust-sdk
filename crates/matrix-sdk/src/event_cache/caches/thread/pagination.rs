@@ -209,6 +209,15 @@ impl PaginatedCache for ThreadEventCacheWrapper {
             ChunkContent::Items(events) => {
                 trace!(?reached_start, "reloaded chunk from disk ({} items)", events.len());
 
+                if state.thread_linked_chunk_mut().coalesce_adjacent_single_item_chunks() > 0 {
+                    state.state.propagate_changes(&state.store).await?;
+                    let coalesce_diffs = state.thread_linked_chunk_mut().updates_as_vector_diffs();
+                    debug_assert!(
+                        coalesce_diffs.is_empty(),
+                        "coalescing adjacent items chunks must not emit vector diffs"
+                    );
+                }
+
                 // Run the post-processing: no event, no receipt event, but a
                 // new event might be acknowledged by a pending receipt, in that
                 // case, we want to recompute the read receipts!
@@ -394,6 +403,8 @@ impl PaginatedCache for ThreadEventCacheWrapper {
             new_gap,
             &topo_ordered_events,
         );
+
+        state.thread_linked_chunk_mut().coalesce_adjacent_single_item_chunks();
 
         // Update the store.
         state.state.propagate_changes(&state.store).await?;

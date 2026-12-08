@@ -459,6 +459,8 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
             &events,
         );
 
+        self.state.thread_linked_chunk.coalesce_adjacent_single_item_chunks();
+
         // Update the store.
         self.state.propagate_changes(&self.store).await?;
 

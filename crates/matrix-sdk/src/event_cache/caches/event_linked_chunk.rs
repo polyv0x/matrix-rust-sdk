@@ -319,6 +319,14 @@ impl EventLinkedChunk {
         self.chunks.push_items_back(events.iter().cloned());
     }
 
+    /// Coalesce adjacent non-empty items chunks when either side holds a single
+    /// item and both fit within `DEFAULT_CHUNK_CAPACITY`.
+    ///
+    /// Returns the number of right-hand chunks removed.
+    pub fn coalesce_adjacent_single_item_chunks(&mut self) -> usize {
+        self.chunks.coalesce_adjacent_single_item_chunks()
+    }
+
     /// Add events from a backwards pagination for this linked chunk by updating
     /// the in-memory linked chunk with the results.
     ///

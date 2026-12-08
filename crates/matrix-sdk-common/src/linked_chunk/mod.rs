@@ -830,6 +830,104 @@ impl<const CAP: usize, Item, Gap> LinkedChunk<CAP, Item, Gap> {
         Ok(position_of_next)
     }
 
+    /// Coalesce adjacent non-empty items chunks when either side contains a
+    /// single item and their combined length does not exceed `CAP`.
+    ///
+    /// Items from the right chunk are moved to the end of the left chunk using
+    /// the standard `DetachLastItems` / `StartReattachItems` / `PushItems` /
+    /// `EndReattachItems` / `RemoveChunk` update sequence so [`AsVector`] emits
+    /// no diffs, [`OrderTracker`] preserves global item indices, and stores can
+    /// vacate the right chunk before reinserting items into the left chunk.
+    ///
+    /// Returns the number of right-hand chunks removed.
+    pub fn coalesce_adjacent_single_item_chunks(&mut self) -> usize
+    where
+        Item: Clone,
+        Gap: Clone,
+    {
+        let mut coalesced = 0;
+
+        loop {
+            let pair = {
+                let mut chunks = self.chunks();
+                let mut prev = chunks.next();
+                let mut found = None;
+
+                for curr in chunks {
+                    if let Some(left) = prev
+                        && let (ChunkContent::Items(left_items), ChunkContent::Items(right_items)) =
+                            (left.content(), curr.content())
+                    {
+                        let left_len = left_items.len();
+                        let right_len = right_items.len();
+
+                        if left_len > 0
+                            && right_len > 0
+                            && (left_len == 1 || right_len == 1)
+                            && left_len + right_len <= CAP
+                        {
+                            found = Some((left.identifier(), curr.identifier()));
+                            break;
+                        }
+                    }
+
+                    prev = Some(curr);
+                }
+
+                found
+            };
+
+            let Some((left_id, right_id)) = pair else {
+                break;
+            };
+
+            let detached_items = {
+                let right_chunk = self
+                    .links
+                    .chunk_mut(right_id)
+                    .expect("`right_id` was just found while iterating chunks");
+
+                let ChunkContent::Items(right_items) = &mut right_chunk.content else {
+                    unreachable!("`right_id` was verified to be an items chunk");
+                };
+
+                if let Some(updates) = self.updates.as_mut() {
+                    updates.push(Update::DetachLastItems { at: Position(right_id, 0) });
+                }
+
+                std::mem::take(right_items)
+            };
+
+            if let Some(updates) = self.updates.as_mut() {
+                updates.push(Update::StartReattachItems);
+            }
+
+            {
+                let left_chunk = self
+                    .links
+                    .chunk_mut(left_id)
+                    .expect("`left_id` was just found while iterating chunks");
+
+                left_chunk.push_items(
+                    detached_items.into_iter(),
+                    &self.chunk_identifier_generator,
+                    &mut self.updates,
+                );
+            }
+
+            if let Some(updates) = self.updates.as_mut() {
+                updates.push(Update::EndReattachItems);
+            }
+
+            self.remove_empty_chunk_at(right_id)
+                .expect("`right_id` is empty and not the only chunk");
+
+            coalesced += 1;
+        }
+
+        coalesced
+    }
+
     /// Replace the gap identified by `chunk_identifier`, by items.
     ///
     /// Because the `chunk_identifier` can represent non-gap chunk, this method
@@ -3707,5 +3805,135 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn test_coalesce_adjacent_single_item_chunks() {
+        use super::{ChunkMetadata, RawChunk, lazy_loader};
+
+        let mut linked_chunk = lazy_loader::from_last_chunk::<3, char, ()>(
+            Some(RawChunk {
+                content: ChunkContent::Items(vec!['d']),
+                previous: Some(ChunkIdentifier(3)),
+                identifier: ChunkIdentifier(4),
+                next: None,
+            }),
+            ChunkIdentifierGenerator::new_from_previous_chunk_identifier(ChunkIdentifier(4)),
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut as_vector = linked_chunk.as_vector().unwrap();
+        let mut order_tracker = linked_chunk
+            .order_tracker(Some(vec![
+                ChunkMetadata {
+                    identifier: ChunkIdentifier(0),
+                    num_items: 2,
+                    previous: None,
+                    next: Some(ChunkIdentifier(1)),
+                },
+                ChunkMetadata {
+                    identifier: ChunkIdentifier(1),
+                    num_items: 1,
+                    previous: Some(ChunkIdentifier(0)),
+                    next: Some(ChunkIdentifier(2)),
+                },
+                ChunkMetadata {
+                    identifier: ChunkIdentifier(2),
+                    num_items: 1,
+                    previous: Some(ChunkIdentifier(1)),
+                    next: Some(ChunkIdentifier(3)),
+                },
+                ChunkMetadata {
+                    identifier: ChunkIdentifier(3),
+                    num_items: 1,
+                    previous: Some(ChunkIdentifier(2)),
+                    next: Some(ChunkIdentifier(4)),
+                },
+                ChunkMetadata {
+                    identifier: ChunkIdentifier(4),
+                    num_items: 1,
+                    previous: Some(ChunkIdentifier(3)),
+                    next: None,
+                },
+            ]))
+            .unwrap();
+
+        // Prepend three lazily-loaded 1-item chunks, leaving chunk 0 unloaded.
+        for (prev, id, next, item) in [
+            (Some(2), 3, Some(4), 'c'),
+            (Some(1), 2, Some(3), 'b'),
+            (Some(0), 1, Some(2), 'a'),
+        ] {
+            lazy_loader::insert_new_first_chunk(
+                &mut linked_chunk,
+                RawChunk {
+                    content: ChunkContent::Items(vec![item]),
+                    previous: prev.map(ChunkIdentifier),
+                    identifier: ChunkIdentifier(id),
+                    next: next.map(ChunkIdentifier),
+                },
+            )
+            .unwrap();
+        }
+
+        // Drain lazy-load updates as `EventLinkedChunk` does.
+        let _ = linked_chunk.updates().unwrap().take();
+        let _ = as_vector.take();
+        order_tracker.flush_updates(true);
+
+        // With CAP = 3, ['a'] ['b'] ['c'] ['d'] coalesces into ['a', 'b', 'c'] ['d'].
+        let coalesced = linked_chunk.coalesce_adjacent_single_item_chunks();
+        assert_eq!(coalesced, 2);
+        assert_items_eq!(linked_chunk, ['a', 'b', 'c'] ['d']);
+
+        // `lazy_previous` on the first loaded chunk stays pointed at chunk 0.
+        assert_eq!(linked_chunk.first_chunk().identifier(), ChunkIdentifier(1));
+        assert_eq!(linked_chunk.first_chunk().lazy_previous(), Some(ChunkIdentifier(0)));
+
+        // Vector-diff observers see zero diffs.
+        assert!(as_vector.take().is_empty());
+
+        // OrderTracker retains exact global indices (offset 2 for unloaded chunk 0).
+        order_tracker.flush_updates(false);
+        for (offset, (pos, _)) in linked_chunk.items().enumerate() {
+            assert_eq!(order_tracker.ordering(pos), Some(2 + offset));
+        }
+
+        // A second call is a no-op because ['a', 'b', 'c'] is at capacity.
+        assert_eq!(linked_chunk.coalesce_adjacent_single_item_chunks(), 0);
+        assert!(
+            linked_chunk
+                .updates()
+                .unwrap()
+                .take()
+                .iter()
+                .any(|u| matches!(u, RemoveChunk(ChunkIdentifier(2))))
+        );
+
+        // Appending after removing the last chunk remains sound.
+        let mut two_chunks = LinkedChunk::<4, char, ()>::new_with_update_history();
+        two_chunks.push_items_back(['x']);
+        two_chunks.push_gap_back(());
+        two_chunks.push_items_back(['y']);
+        let gap_id = two_chunks.chunk_identifier(|c| c.is_gap()).unwrap();
+        two_chunks.remove_empty_chunk_at(gap_id).unwrap();
+        let mut two_vec = two_chunks.as_vector().unwrap();
+        let _ = two_vec.take();
+        assert_eq!(two_chunks.coalesce_adjacent_single_item_chunks(), 1);
+        assert!(two_vec.take().is_empty());
+        assert_items_eq!(two_chunks, ['x', 'y']);
+        two_chunks.push_items_back(['z']);
+        assert_items_eq!(two_chunks, ['x', 'y', 'z']);
+
+        // Adjacent multi-item chunks (both > 1) are not coalesced.
+        let mut multi = LinkedChunk::<6, char, ()>::new_with_update_history();
+        multi.push_items_back(['a', 'b']);
+        multi.push_gap_back(());
+        multi.push_items_back(['c', 'd']);
+        let gap_id = multi.chunk_identifier(|c| c.is_gap()).unwrap();
+        multi.remove_empty_chunk_at(gap_id).unwrap();
+        assert_eq!(multi.coalesce_adjacent_single_item_chunks(), 0);
+        assert_items_eq!(multi, ['a', 'b'] ['c', 'd']);
     }
 }
