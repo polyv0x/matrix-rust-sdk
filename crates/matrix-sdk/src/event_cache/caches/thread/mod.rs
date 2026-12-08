@@ -1359,6 +1359,7 @@ mod timed_tests {
 
         let event_id_0 = event_id!("$ev0");
         let event_id_1 = event_id!("$ev1");
+        let event_id_2 = event_id!("$ev2");
 
         let thread_root =
             f.text_msg("gr00t").event_id(thread_id).in_thread(thread_id, thread_id).into_event();
@@ -1366,9 +1367,11 @@ mod timed_tests {
             f.text_msg("hello").event_id(event_id_0).in_thread(thread_id, event_id_0).into_event();
         let event_1 =
             f.text_msg("world").event_id(event_id_1).in_thread(thread_id, event_id_1).into_event();
+        let event_2 =
+            f.text_msg("again").event_id(event_id_2).in_thread(thread_id, event_id_2).into_event();
 
-        // Fill the event cache store with an initial linked chunk with 2 events
-        // chunks.
+        // Fill the event cache store with an initial linked chunk with 2 multi-item
+        // events chunks (so single-item coalescing does not merge them).
         let event_cache_store = MemoryStore::new();
         event_cache_store
             .handle_linked_chunk_updates(
@@ -1390,7 +1393,7 @@ mod timed_tests {
                     },
                     Update::PushItems {
                         at: Position::new(ChunkIdentifier::new(1), 0),
-                        items: vec![event_1],
+                        items: vec![event_1, event_2],
                     },
                 ],
             )
@@ -1416,10 +1419,11 @@ mod timed_tests {
         let (thread_event_cache, _drop_handles) =
             event_cache.thread(room_id, thread_id).await.unwrap();
 
-        // Sanity check: lazily loaded, so only includes one item at start.
+        // Sanity check: lazily loaded, so only includes the last chunk at start.
         let (events1, mut stream1) = thread_event_cache.subscribe().await.unwrap();
-        assert_eq!(events1.len(), 1);
+        assert_eq!(events1.len(), 2);
         assert_eq!(events1[0].event_id(), Some(event_id_1));
+        assert_eq!(events1[1].event_id(), Some(event_id_2));
         assert!(stream1.is_empty());
 
         let mut generic_stream = event_cache.subscribe_to_room_generic_updates();
@@ -1454,13 +1458,14 @@ mod timed_tests {
         assert!(generic_stream.is_empty());
 
         // Have another subscriber. Since it's not the first one, and the
-        // previous one loaded some more events, the second subscribers sees
+        // previous one loaded some more events, the second subscriber sees
         // them all.
         let (events2, stream2) = thread_event_cache.subscribe().await.unwrap();
-        assert_eq!(events2.len(), 3);
+        assert_eq!(events2.len(), 4);
         assert_eq!(events2[0].event_id(), Some(thread_id));
         assert_eq!(events2[1].event_id(), Some(event_id_0));
         assert_eq!(events2[2].event_id(), Some(event_id_1));
+        assert_eq!(events2[3].event_id(), Some(event_id_2));
         assert!(stream2.is_empty());
 
         // Grab a receiver for testing no diffs is sent.
@@ -1480,19 +1485,22 @@ mod timed_tests {
         drop(stream2);
         yield_now().await;
 
-        // The linked chunk must have auto-shrunk by now.
-
+        // Immediately after dropping the last subscriber, the thread grace
+        // period preserves in-memory chunks instead of evicting right away.
         {
-            // Check the inner state: there's no more shared auto-shrinker.
             let state = thread_event_cache.inner.state.read().await.unwrap();
             assert_eq!(state.subscribers_handle().count(), 0);
-
-            // No diff is sent when the linked chunk has auto-shrunk.
             assert!(subscriber.is_empty());
             assert!(generic_stream.is_empty());
+            assert_eq!(state.thread_linked_chunk().events().count(), 4);
         }
 
-        // Getting the events will only give us the latest chunk.
+        // Calling `auto_shrink_if_no_subscribers` directly shrinks to the last chunk.
+        {
+            let mut state = thread_event_cache.inner.state.write().await.unwrap();
+            let _ = state.auto_shrink_if_no_subscribers().await.unwrap();
+        }
+
         let events3 = thread_event_cache
             .inner
             .state
@@ -1503,8 +1511,9 @@ mod timed_tests {
             .events()
             .map(|(_position, item)| item.clone())
             .collect::<Vec<_>>();
-        assert_eq!(events3.len(), 1);
+        assert_eq!(events3.len(), 2);
         assert_eq!(events3[0].event_id(), Some(event_id_1));
+        assert_eq!(events3[1].event_id(), Some(event_id_2));
     }
 
     #[async_test]
@@ -1726,6 +1735,144 @@ mod timed_tests {
         for (idx, (pos, _)) in state.thread_linked_chunk().events().enumerate() {
             assert_eq!(state.thread_linked_chunk().event_order(pos), Some(idx));
         }
+    }
+
+    #[async_test]
+    async fn test_thread_auto_shrink_grace_period_preserves_on_reopen_and_shrinks_after_expiry() {
+        use std::time::Duration;
+
+        use tokio::sync::mpsc;
+
+        use crate::event_cache::{AutoShrinkMessage, tasks};
+
+        let room_id = room_id!("!r_grace");
+        let thread_id = event_id!("$t_grace");
+        let ev0 = event_id!("$ev0");
+        let ev1 = event_id!("$ev1");
+        let ev2 = event_id!("$ev2");
+
+        let f = EventFactory::new().room(room_id).sender(User::Alice);
+        let event_cache_store = MemoryStore::new();
+        event_cache_store
+            .handle_linked_chunk_updates(
+                LinkedChunkId::Thread(room_id, thread_id),
+                vec![
+                    Update::NewItemsChunk {
+                        previous: None,
+                        new: ChunkIdentifier::new(0),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(0), 0),
+                        items: vec![
+                            f.text_msg("root").event_id(thread_id).into_event(),
+                            f.text_msg("r0").event_id(ev0).in_thread(thread_id, thread_id).into_event(),
+                        ],
+                    },
+                    Update::NewItemsChunk {
+                        previous: Some(ChunkIdentifier::new(0)),
+                        new: ChunkIdentifier::new(1),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(1), 0),
+                        items: vec![
+                            f.text_msg("r1").event_id(ev1).in_thread(thread_id, ev0).into_event(),
+                            f.text_msg("r2").event_id(ev2).in_thread(thread_id, ev1).into_event(),
+                        ],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let client = MockClientBuilder::new(None)
+            .on_builder(move |builder| {
+                builder.store_config(
+                    StoreConfig::new(CrossProcessLockConfig::multi_process("grace"))
+                        .event_cache_store(event_cache_store),
+                )
+            })
+            .build()
+            .await;
+
+        let event_cache = client.event_cache().unwrap();
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+
+        let (tx, rx) = mpsc::channel(8);
+        let grace = Duration::from_millis(80);
+        let task = tokio::spawn(tasks::auto_shrink_linked_chunk_task_with_thread_grace(
+            Arc::downgrade(&event_cache.inner),
+            rx,
+            grace,
+        ));
+
+        let (thread_cache, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
+        let (_, stream1) = thread_cache.subscribe().await.unwrap();
+        thread_cache.pagination().run_backwards_once(20).await.unwrap();
+        assert_eq!(
+            thread_cache.inner.state.read().await.unwrap().thread_linked_chunk().events().count(),
+            4
+        );
+
+        // Quick close and reopen within the grace window keeps all chunks loaded.
+        drop(stream1);
+        tx.send(AutoShrinkMessage::Thread {
+            room_id: room_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let (reopened, stream2) = thread_cache.subscribe().await.unwrap();
+        assert_eq!(reopened.len(), 4);
+
+        // Even past the original deadline, the active subscriber prevents shrinking.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(
+            thread_cache.inner.state.read().await.unwrap().thread_linked_chunk().events().count(),
+            4
+        );
+
+        // Closing and re-sending resets the grace deadline.
+        drop(stream2);
+        tx.send(AutoShrinkMessage::Thread {
+            room_id: room_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        tx.send(AutoShrinkMessage::Thread {
+            room_id: room_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        assert_eq!(
+            thread_cache.inner.state.read().await.unwrap().thread_linked_chunk().events().count(),
+            4
+        );
+
+        // Once the reset grace deadline elapses with zero subscribers, it shrinks.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let shrunk: Vec<_> = thread_cache
+            .inner
+            .state
+            .read()
+            .await
+            .unwrap()
+            .thread_linked_chunk()
+            .events()
+            .filter_map(|(_, ev)| ev.event_id().map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(shrunk, vec![ev1.to_owned(), ev2.to_owned()]);
+
+        // Closing the channel exits the task cleanly.
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
     }
 
 }

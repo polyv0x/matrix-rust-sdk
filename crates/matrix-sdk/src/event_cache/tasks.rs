@@ -16,13 +16,16 @@ use std::{
     collections::HashMap,
     ops::ControlFlow,
     sync::{Arc, Weak},
+    time::Duration,
 };
 
 use eyeball::Subscriber;
 use matrix_sdk_base::{
     linked_chunk::OwnedLinkedChunkId, serde_helpers::extract_thread_root_from_content,
 };
-use ruma::{OwnedEventId, OwnedTransactionId, OwnedUserId, RoomId};
+use ruma::{
+    EventId, OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId, time::Instant,
+};
 use tokio::{
     select,
     sync::{
@@ -73,6 +76,11 @@ pub(super) async fn ignore_user_list_update_task(
     .await;
 }
 
+/// Grace period before an unsubscribed thread linked chunk is auto-shrunk back
+/// to its last persisted chunk, avoiding immediate eviction on quick close and
+/// reopen cycles.
+pub(super) const THREAD_AUTO_SHRINK_GRACE_PERIOD: Duration = Duration::from_secs(30);
+
 /// Spawns the task that will listen to auto-shrink notifications.
 ///
 /// The auto-shrink mechanism works this way:
@@ -83,61 +91,139 @@ pub(super) async fn ignore_user_list_update_task(
 /// - When that subscriber is dropped, it will decrement that count; and notify
 ///   the task below if it reached 0.
 /// - The task spawned here, owned by the [`EventCacheInner`], will listen to
-///   such notifications that a room may be shrunk. It will attempt an
-///   auto-shrink, by letting the inner state decide whether this is a good time
-///   to do so (new subscribers might have spawned in the meanwhile).
+///   such notifications that a room or thread may be shrunk. Room notifications
+///   run immediately; thread notifications wait for
+///   [`THREAD_AUTO_SHRINK_GRACE_PERIOD`] (reset if the thread is reopened and
+///   closed again) before letting the inner state decide whether it is still
+///   unsubscribed and ready to shrink.
 ///
 /// [`RoomEventCache`]: super::RoomEventCache
 /// [`EventCacheInner`]: super::EventCacheInner
 #[instrument(skip_all)]
 pub(super) async fn auto_shrink_linked_chunk_task(
     inner: Weak<EventCacheInner>,
-    mut auto_shrink_receiver: mpsc::Receiver<AutoShrinkMessage>,
+    auto_shrink_receiver: mpsc::Receiver<AutoShrinkMessage>,
 ) {
-    while let Some(message) = auto_shrink_receiver.recv().await {
-        trace!(?message, "received notification to shrink");
+    auto_shrink_linked_chunk_task_with_thread_grace(
+        inner,
+        auto_shrink_receiver,
+        THREAD_AUTO_SHRINK_GRACE_PERIOD,
+    )
+    .await;
+}
 
-        let Some(inner) = inner.upgrade() else {
+pub(super) async fn auto_shrink_linked_chunk_task_with_thread_grace(
+    inner: Weak<EventCacheInner>,
+    mut auto_shrink_receiver: mpsc::Receiver<AutoShrinkMessage>,
+    thread_grace_period: Duration,
+) {
+    let mut pending_threads: HashMap<(OwnedRoomId, OwnedEventId), Instant> = HashMap::new();
+
+    loop {
+        let next_deadline = pending_threads.values().min().copied();
+        let sleep_until_next = async {
+            match next_deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if !remaining.is_zero() {
+                        matrix_sdk_common::sleep::sleep(remaining).await;
+                    }
+                }
+                None => std::future::pending().await,
+            }
+        };
+
+        select! {
+            biased;
+
+            maybe_message = auto_shrink_receiver.recv() => {
+                let Some(message) = maybe_message else {
+                    break;
+                };
+
+                trace!(?message, "received notification to shrink");
+
+                match message {
+                    AutoShrinkMessage::Room { room_id } => {
+                        let Some(inner) = inner.upgrade() else {
+                            return;
+                        };
+                        shrink_room(inner.as_ref(), &room_id).await;
+                    }
+
+                    AutoShrinkMessage::Thread { room_id, thread_id } => {
+                        if thread_grace_period.is_zero() {
+                            let Some(inner) = inner.upgrade() else {
+                                return;
+                            };
+                            shrink_thread(inner.as_ref(), &room_id, &thread_id).await;
+                        } else {
+                            pending_threads
+                                .insert((room_id, thread_id), Instant::now() + thread_grace_period);
+                        }
+                    }
+                }
+            }
+
+            () = sleep_until_next, if next_deadline.is_some() => {
+                let Some(inner) = inner.upgrade() else {
+                    return;
+                };
+
+                let now = Instant::now();
+                let due: Vec<(OwnedRoomId, OwnedEventId)> = pending_threads
+                    .iter()
+                    .filter_map(|(key, deadline)| (*deadline <= now).then(|| key.clone()))
+                    .collect();
+
+                for key in due {
+                    pending_threads.remove(&key);
+                    shrink_thread(inner.as_ref(), &key.0, &key.1).await;
+                }
+            }
+        }
+    }
+
+    info!("Auto-shrink linked chunk task has been closed, exiting");
+
+    async fn shrink_room(inner: &EventCacheInner, room_id: &RoomId) {
+        let ControlFlow::Continue(caches) = all_caches(inner, room_id).await else {
             return;
         };
 
-        let maybe_diffs = match message {
-            AutoShrinkMessage::Room { room_id } => {
-                let ControlFlow::Continue(caches) = all_caches(inner.as_ref(), &room_id).await
-                else {
-                    continue;
-                };
-
-                match caches.room().state().write().await {
-                    Ok(mut state) => state.auto_shrink_if_no_subscribers().await,
-                    Err(err) => {
-                        warn!(%room_id, ?err, "Failed to get the `RoomEventCacheStateLock`");
-                        continue;
-                    }
-                }
-            }
-
-            AutoShrinkMessage::Thread { room_id, thread_id } => {
-                let ControlFlow::Continue(caches) = all_caches(inner.as_ref(), &room_id).await
-                else {
-                    continue;
-                };
-
-                let Ok(cache) = caches.thread(thread_id.clone()).await else {
-                    warn!(%room_id, %thread_id, "Failed to get the `ThreadEventCache`");
-                    continue;
-                };
-
-                match cache.state().write().await {
-                    Ok(mut state) => state.auto_shrink_if_no_subscribers().await,
-                    Err(err) => {
-                        warn!(%room_id, ?err, "Failed to get the `ThreadEventCacheStateLock`");
-                        continue;
-                    }
-                }
+        let maybe_diffs = match caches.room().state().write().await {
+            Ok(mut state) => state.auto_shrink_if_no_subscribers().await,
+            Err(err) => {
+                warn!(%room_id, ?err, "Failed to get the `RoomEventCacheStateLock`");
+                return;
             }
         };
 
+        handle_shrink_result(maybe_diffs);
+    }
+
+    async fn shrink_thread(inner: &EventCacheInner, room_id: &RoomId, thread_id: &EventId) {
+        let ControlFlow::Continue(caches) = all_caches(inner, room_id).await else {
+            return;
+        };
+
+        let Ok(cache) = caches.thread(thread_id.to_owned()).await else {
+            warn!(%room_id, %thread_id, "Failed to get the `ThreadEventCache`");
+            return;
+        };
+
+        let maybe_diffs = match cache.state().write().await {
+            Ok(mut state) => state.auto_shrink_if_no_subscribers().await,
+            Err(err) => {
+                warn!(%room_id, ?err, "Failed to get the `ThreadEventCacheStateLock`");
+                return;
+            }
+        };
+
+        handle_shrink_result(maybe_diffs);
+    }
+
+    fn handle_shrink_result<T>(maybe_diffs: super::Result<T>) {
         match maybe_diffs {
             Ok(_diffs) => {
                 // Two situations here:
@@ -159,8 +245,6 @@ pub(super) async fn auto_shrink_linked_chunk_task(
             }
         }
     }
-
-    info!("Auto-shrink linked chunk task has been closed, exiting");
 
     async fn all_caches(
         inner: &EventCacheInner,
