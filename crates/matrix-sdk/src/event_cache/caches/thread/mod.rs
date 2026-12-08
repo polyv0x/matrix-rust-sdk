@@ -1471,4 +1471,114 @@ mod timed_tests {
         assert_eq!(events3.len(), 1);
         assert_eq!(events3[0].event_id(), Some(event_id_1));
     }
+
+    #[async_test]
+    async fn test_non_limited_sync_clears_prev_batch_when_thread_non_empty() {
+        let room_id = room_id!("!r0");
+        let thread_root = event_id!("$root");
+        let ev1 = event_id!("$ev1");
+        let ev2 = event_id!("$ev2");
+        let ev3 = event_id!("$ev3");
+
+        let f = EventFactory::new().room(room_id).sender(User::Alice);
+        let event_cache_store = Arc::new(MemoryStore::new());
+
+        let client = MockClientBuilder::new(None)
+            .on_builder(|builder| {
+                builder
+                    .store_config(
+                        StoreConfig::new(CrossProcessLockConfig::multi_process("holder"))
+                            .event_cache_store(event_cache_store.clone()),
+                    )
+                    .with_threading_support(ThreadingSupport::Enabled {
+                        with_subscriptions: false,
+                    })
+            })
+            .build()
+            .await;
+
+        let event_cache = client.event_cache().unwrap();
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+
+        let (thread_event_cache, _drop_handles) =
+            event_cache.thread(room_id, thread_root).await.unwrap();
+
+        // Initial non-limited sync into an empty thread keeps its `prev_batch`.
+        thread_event_cache
+            .handle_joined_room_update(
+                Timeline {
+                    limited: false,
+                    prev_batch: Some("pb_initial".to_owned()),
+                    events: vec![
+                        f.text_msg("first")
+                            .event_id(ev1)
+                            .in_thread(thread_root, thread_root)
+                            .into_event(),
+                    ],
+                },
+                MaybeReceiptEventContent::none(),
+            )
+            .await
+            .unwrap();
+
+        // Subsequent non-limited sync with a `prev_batch` token must clear it
+        // and append to the existing `Items` chunk without inserting a gap.
+        thread_event_cache
+            .handle_joined_room_update(
+                Timeline {
+                    limited: false,
+                    prev_batch: Some("pb_incremental".to_owned()),
+                    events: vec![
+                        f.text_msg("second")
+                            .event_id(ev2)
+                            .in_thread(thread_root, ev1)
+                            .into_event(),
+                    ],
+                },
+                MaybeReceiptEventContent::none(),
+            )
+            .await
+            .unwrap();
+
+        {
+            let state = thread_event_cache.inner.state.read().await.unwrap();
+            let chunks: Vec<_> = state.thread_linked_chunk().chunks().collect();
+            assert_eq!(chunks.len(), 2);
+            assert_matches!(chunks[0].content(), ChunkContent::Gap(Gap { token }) => {
+                assert_eq!(token, "pb_initial");
+            });
+            assert_matches!(chunks[1].content(), ChunkContent::Items(items) => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].event_id(), Some(ev1));
+                assert_eq!(items[1].event_id(), Some(ev2));
+            });
+        }
+
+        // A limited sync still records its `prev_batch` gap.
+        thread_event_cache
+            .handle_joined_room_update(
+                Timeline {
+                    limited: true,
+                    prev_batch: Some("pb_limited".to_owned()),
+                    events: vec![
+                        f.text_msg("third")
+                            .event_id(ev3)
+                            .in_thread(thread_root, ev2)
+                            .into_event(),
+                    ],
+                },
+                MaybeReceiptEventContent::none(),
+            )
+            .await
+            .unwrap();
+
+        let persisted = event_cache_store
+            .load_all_chunks(LinkedChunkId::Thread(room_id, thread_root))
+            .await
+            .unwrap();
+        assert_eq!(persisted.len(), 4);
+        assert_matches!(&persisted[2].content, ChunkContent::Gap(Gap { token }) => {
+            assert_eq!(token, "pb_limited");
+        });
+    }
 }

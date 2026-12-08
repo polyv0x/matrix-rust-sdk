@@ -397,10 +397,10 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
     #[must_use = "Propagate `VectorDiff` updates via `TimelineVectorDiffs`"]
     pub async fn handle_sync(
         &mut self,
-        timeline: Timeline,
+        mut timeline: Timeline,
         read_receipts: &MaybeReceiptEventContent,
     ) -> Result<(bool, Vec<VectorDiff<Event>>)> {
-        let prev_batch_token = &timeline.prev_batch;
+        let mut prev_batch_token = timeline.prev_batch.take();
 
         let DeduplicationOutcome {
             all_events: events,
@@ -415,6 +415,16 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
             timeline.events,
         )
         .await?;
+
+        // Match `RoomEventCacheState::handle_sync`: if the timeline isn't
+        // limited and we already knew about some past events, the sync batch is
+        // contiguous with our head, so ditch `prev_batch` to avoid inserting
+        // stale gap tokens between incremental thread replies.
+        if !timeline.limited && self.state.thread_linked_chunk.events().next().is_some()
+            || all_duplicates
+        {
+            prev_batch_token = None;
+        }
 
         if all_duplicates {
             // If all events are duplicates, we don't need to do anything;
@@ -445,7 +455,7 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
         self.remove_events(in_memory_duplicated_event_ids, in_store_duplicated_event_ids).await?;
 
         self.state.thread_linked_chunk.push_live_events(
-            prev_batch_token.as_ref().map(|prev_token| Gap { token: prev_token.clone() }),
+            prev_batch_token.map(|prev_token| Gap { token: prev_token }),
             &events,
         );
 
